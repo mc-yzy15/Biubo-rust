@@ -295,11 +295,11 @@ fn parse_field_token(raw: &str) -> Result<AstNode, String> {
 
     if rest.starts_with('"') && rest.ends_with('"') && rest.len() >= 2 {
         let inner = &rest[1..rest.len() - 1];
-        if inner.starts_with('~') {
+        if let Some(fuzzy) = inner.strip_prefix('~') {
             return Ok(AstNode::Field {
                 field: fname.to_lowercase(),
                 op: FieldOp::Fuzzy,
-                value: FieldValue::Str(inner[1..].to_string()),
+                value: FieldValue::Str(fuzzy.to_string()),
             });
         }
         return Ok(AstNode::Field {
@@ -322,11 +322,11 @@ fn parse_field_token(raw: &str) -> Result<AstNode, String> {
         });
     }
 
-    if rest.starts_with('~') {
+    if let Some(stripped) = rest.strip_prefix('~') {
         return Ok(AstNode::Field {
             field: fname.to_lowercase(),
             op: FieldOp::Fuzzy,
-            value: FieldValue::Str(rest[1..].to_string()),
+            value: FieldValue::Str(stripped.to_string()),
         });
     }
 

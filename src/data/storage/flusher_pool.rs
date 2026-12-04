@@ -16,6 +16,15 @@ struct FlushEntry {
     max_backup: usize,
 }
 
+/// One pending flush: shared state, dirty flag, backing file, backup policy.
+type FlushBatchEntry = (
+    Arc<Mutex<HashMap<String, serde_json::Value>>>,
+    Arc<AtomicBool>,
+    PathBuf,
+    bool,
+    usize,
+);
+
 /// Shared flusher pool that replaces per-Database dedicated OS threads.
 ///
 /// N worker threads (default = CPU count) handle flushing for all registered
@@ -61,13 +70,7 @@ impl FlusherPool {
                         break;
                     }
 
-                    let batch: Vec<(
-                        Arc<Mutex<HashMap<String, serde_json::Value>>>,
-                        Arc<AtomicBool>,
-                        PathBuf,
-                        bool,
-                        usize,
-                    )> = {
+                    let batch: Vec<FlushBatchEntry> = {
                         let mut guard = reg.lock();
                         guard.retain(|e| e.alive.load(Ordering::Acquire));
                         guard

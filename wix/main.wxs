@@ -21,8 +21,9 @@
 
     <MediaTemplate EmbedCab="yes" />
 
-    <Icon Id="icon.ico" SourceFile="assets\icon.ico" />
-    <Property Id="ARPPRODUCTICON" Value="icon.ico" />
+    <!-- NOTE: no Icon/ARPPRODUCTICON: assets/icon.ico does not exist in the
+         repository and a missing icon file fails the whole MSI build. -->
+
     <Property Id="ARPHELPLINK" Value="https://github.com/mc-yzy15/Biubo-rust" />
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/mc-yzy15/Biubo-rust" />
 
@@ -66,10 +67,12 @@
           </Component>
 
           <Component Id="ConfigFile" Guid="B2C3D4E5-F6A7-8901-BCDE-F12345678901">
+            <!-- Ship the example configuration, never the developer's real
+                 config.json (which contains machine-specific paths). -->
             <File
-              Id="config_json"
-              Name="config.json"
-              Source="config.json"
+              Id="config_example_json"
+              Name="config.example.json"
+              Source="config.example.json"
               KeyPath="yes" />
           </Component>
         </Directory>

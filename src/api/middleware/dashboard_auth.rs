@@ -33,7 +33,7 @@ pub async fn dashboard_auth_middleware(
         .into_response()
 }
 
-fn check_session_cookie(headers: &HeaderMap, state: &Arc<AppState>) -> bool {
+pub fn check_session_cookie(headers: &HeaderMap, state: &Arc<AppState>) -> bool {
     let cookie_header = match headers.get("cookie").and_then(|v| v.to_str().ok()) {
         Some(c) => c,
         None => return false,

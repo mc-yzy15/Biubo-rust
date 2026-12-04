@@ -11,6 +11,7 @@ services:
     environment:
       - WAF_PORT=${WAF_PORT:-80}
       - RUST_LOG=${RUST_LOG:-info}
+      - WAF_CONFIG_PATH=/app/config/config.json
       - WAF_DASHBOARD_PASSWORD=${WAF_DASHBOARD_PASSWORD:-}
       - WAF_CORS_ORIGINS=${WAF_CORS_ORIGINS:-[]}
       - WAF_API_KEY=${WAF_API_KEY:-}
@@ -27,6 +28,7 @@ services:
     volumes:
       - waf-data:/app/data
       - waf-ssl:/app/ssl
+      # Persist config.json (dashboard setup, proxy map, SSL settings).
       - waf-config:/app/config
     depends_on:
       redis:

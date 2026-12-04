@@ -38,6 +38,14 @@ pub struct Settings {
     pub host_forward: bool,
     pub proxy_map: HashMap<String, String>,
 
+    /// When true (default), upstream targets from proxy_map are trusted even
+    /// if they resolve to private/loopback addresses — the common deployment
+    /// where the WAF protects a local or containerized backend. When false,
+    /// every target is validated against SSRF (private/loopback/link-local
+    /// ranges are blocked) and the outbound client is pinned to the validated
+    /// DNS answer set.
+    pub trust_private_backends: bool,
+
     pub api_key: String,
     pub llm_model: String,
     pub llm_base_url: String,
@@ -164,6 +172,7 @@ impl Default for Settings {
             cors_origins: vec!["http://ip.zplb.org.cn:7000".to_string()],
 
             host_forward: false,
+            trust_private_backends: true,
             proxy_map: HashMap::new(),
 
             api_key: String::new(),
@@ -287,6 +296,7 @@ struct PersistedConfig {
     dashboard_password: Option<String>,
     cors_origins: Option<Vec<String>>,
     proxy_map: Option<HashMap<String, String>>,
+    trust_private_backends: Option<bool>,
     dashboard_path: Option<String>,
     api_key: Option<String>,
     llm_model: Option<String>,
@@ -410,6 +420,14 @@ impl Settings {
             || !self.api_key.is_empty()
     }
 
+    /// Resolve the config.json location (env override first, project root
+    /// fallback) so container deployments can persist it on a volume.
+    fn config_path(&self) -> PathBuf {
+        env::var("WAF_CONFIG_PATH")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| self.project_root.join("config.json"))
+    }
+
     pub fn save_config(&self) {
         if let Err(e) = self.try_save_config() {
             tracing::error!("Failed to save config.json: {}", e);
@@ -419,12 +437,13 @@ impl Settings {
     /// Persist the current settings and report failures to callers that must not
     /// publish an in-memory configuration unless persistence succeeded.
     pub fn try_save_config(&self) -> Result<(), String> {
-        let config_path = self.project_root.join("config.json");
+        let config_path = self.config_path();
         let config_data = serde_json::json!({
             "WAF_PORT": self.waf_port,
             "DASHBOARD_PASSWORD": Self::hash_secret_for_storage(&self.dashboard_password),
             "CORS_ORIGINS": self.cors_origins,
             "PROXY_MAP": self.proxy_map,
+            "TRUST_PRIVATE_BACKENDS": self.trust_private_backends,
             "DASHBOARD_PATH": self.dashboard_path,
             "LLM_MODEL": self.llm_model,
             "LLM_BASE_URL": self.llm_base_url,
@@ -455,14 +474,24 @@ impl Settings {
 
         let content = serde_json::to_string_pretty(&config_data)
             .map_err(|e| format!("Failed to serialize config.json: {}", e))?;
-        fs::write(&config_path, content)
-            .map_err(|e| format!("Failed to write config.json: {}", e))?;
+        // Atomic write: persist to a temp file, then rename over the target,
+        // so a crash mid-write never leaves a truncated config.json behind.
+        let tmp_path = config_path.with_extension("json.tmp");
+        fs::write(&tmp_path, &content)
+            .map_err(|e| format!("Failed to write {}: {}", tmp_path.display(), e))?;
+        fs::rename(&tmp_path, &config_path)
+            .or_else(|_| {
+                // Fall back to an explicit replace for filesystems where
+                // rename-over-existing is restricted (rare on Windows).
+                fs::copy(&tmp_path, &config_path).and_then(|_| fs::remove_file(&tmp_path))
+            })
+            .map_err(|e| format!("Failed to replace {}: {}", config_path.display(), e))?;
         tracing::info!("Configuration saved to {:?}", config_path);
         Ok(())
     }
 
     fn load_config_file(&mut self) {
-        let config_path = self.project_root.join("config.json");
+        let config_path = self.config_path();
         if !config_path.exists() {
             return;
         }
@@ -481,6 +510,9 @@ impl Settings {
                     }
                     if let Some(v) = cfg.proxy_map {
                         self.proxy_map = v;
+                    }
+                    if let Some(v) = cfg.trust_private_backends {
+                        self.trust_private_backends = v;
                     }
                     if let Some(v) = cfg.dashboard_path {
                         self.dashboard_path = v;
@@ -595,6 +627,9 @@ impl Settings {
         }
         if let Ok(v) = env::var("WAF_API_KEY") {
             self.api_key = v;
+        }
+        if let Ok(v) = env::var("WAF_TRUST_PRIVATE_BACKENDS") {
+            self.trust_private_backends = v.to_lowercase() == "true";
         }
         if let Ok(v) = env::var("WAF_LLM_MODEL") {
             self.llm_model = v;

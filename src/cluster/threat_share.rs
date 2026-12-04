@@ -112,7 +112,7 @@ impl ThreatIntelligenceShare {
         let mut events: Vec<ThreatEvent> =
             self.event_log.iter().map(|e| e.value().clone()).collect();
 
-        events.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
+        events.sort_by_key(|e| std::cmp::Reverse(e.timestamp));
 
         events.into_iter().take(limit).collect()
     }

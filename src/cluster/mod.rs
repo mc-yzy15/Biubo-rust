@@ -247,7 +247,7 @@ impl ClusterManager {
             entry.value_mut().node.uptime_seconds = uptime.num_seconds() as u64;
         }
 
-        if counter % 100 == 0 {
+        if counter.is_multiple_of(100) {
             tracing::debug!(
                 "Heartbeat sent (count: {}), role: {}, nodes: {}",
                 counter,
@@ -368,7 +368,7 @@ impl ClusterManager {
             candidates.push((self.node_id.clone(), elapsed.num_seconds() as u64));
         }
 
-        candidates.sort_by(|a, b| b.1.cmp(&a.1));
+        candidates.sort_by_key(|c| std::cmp::Reverse(c.1));
 
         if let Some((primary_id, _)) = candidates.first() {
             tracing::info!(
@@ -446,7 +446,7 @@ impl ClusterManager {
             return self.elect_primary();
         }
 
-        candidates.sort_by(|a, b| b.1.cmp(&a.1));
+        candidates.sort_by_key(|c| std::cmp::Reverse(c.1));
 
         if let Some((new_primary_id, _)) = candidates.first() {
             tracing::info!(
@@ -582,7 +582,7 @@ impl ClusterManager {
             role: self.role.clone(),
             nodes: self.nodes.clone(),
             status: self.status.clone(),
-            start_time: self.start_time.clone(),
+            start_time: self.start_time,
             settings: self.settings.clone(),
             heartbeat_counter: self.heartbeat_counter.clone(),
         }

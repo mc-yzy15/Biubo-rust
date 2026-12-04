@@ -31,6 +31,8 @@ struct ConfigUpdateRequest {
     dashboard_path: Option<String>,
     #[serde(alias = "PROXY_MAP")]
     proxy_map: Option<std::collections::HashMap<String, String>>,
+    #[serde(alias = "TRUST_PRIVATE_BACKENDS")]
+    trust_private_backends: Option<bool>,
     #[serde(alias = "API_KEY")]
     api_key: Option<String>,
     #[serde(alias = "LLM_MODEL")]
@@ -150,6 +152,7 @@ async fn get_config(State(state): State<Arc<AppState>>) -> Response {
         "WAF_PORT": s.waf_port,
         "DASHBOARD_PATH": s.dashboard_path,
         "PROXY_MAP": s.proxy_map,
+        "TRUST_PRIVATE_BACKENDS": s.trust_private_backends,
         "API_KEY": masked_api_key,
         "DASHBOARD_PASSWORD": masked_dashboard_password,
         "LLM_MODEL": s.llm_model,
@@ -196,8 +199,9 @@ async fn update_config(
     State(state): State<Arc<AppState>>,
     axum::Json(payload): axum::Json<ConfigUpdateRequest>,
 ) -> Response {
-    let mut guard = state.settings.write();
-    let previous = Arc::clone(&guard);
+    // All heavy work (secret hashing, config validation, file IO) happens
+    // outside the write lock so concurrent request handling never stalls.
+    let previous = Arc::clone(&state.settings.read());
     let candidate = match apply_config_update(&previous, payload) {
         Ok(candidate) => candidate,
         Err(errors) => {
@@ -235,18 +239,16 @@ async fn update_config(
             .with_status(StatusCode::INTERNAL_SERVER_ERROR);
     }
 
-    let config_root = candidate.project_root.clone();
     rollback_snapshots()
         .lock()
-        .insert(config_root, (*previous).clone());
-    *guard = Arc::new(candidate);
+        .insert(candidate.project_root.clone(), (*previous).clone());
+    *state.settings.write() = Arc::new(candidate);
     invalidate_rules_cache("config update");
     Json(ApiResponse::<()>::ok()).into_response()
 }
 
 async fn rollback_config(State(state): State<Arc<AppState>>) -> Response {
-    let mut guard = state.settings.write();
-    let current = Arc::clone(&guard);
+    let current = Arc::clone(&state.settings.read());
     let config_root = current.project_root.clone();
     let previous = match rollback_snapshots().lock().get(&config_root).cloned() {
         Some(settings) => settings,
@@ -267,7 +269,7 @@ async fn rollback_config(State(state): State<Arc<AppState>>) -> Response {
     }
 
     rollback_snapshots().lock().remove(&config_root);
-    *guard = Arc::new(previous);
+    *state.settings.write() = Arc::new(previous);
     invalidate_rules_cache("config rollback");
     Json(ApiResponse::<()>::ok()).into_response()
 }
@@ -308,6 +310,9 @@ fn apply_config_update(
     }
     if let Some(v) = payload.proxy_map {
         settings.proxy_map = v;
+    }
+    if let Some(v) = payload.trust_private_backends {
+        settings.trust_private_backends = v;
     }
     if let Some(v) = payload.api_key {
         if !looks_masked_secret(&v) {

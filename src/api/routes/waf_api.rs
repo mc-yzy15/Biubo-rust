@@ -517,7 +517,7 @@ fn get_top_threats() -> Vec<ThreatEntry> {
         }
     }
 
-    threats.sort_by(|a, b| b.count.cmp(&a.count));
+    threats.sort_by_key(|t| std::cmp::Reverse(t.count));
     threats.truncate(10);
 
     threats

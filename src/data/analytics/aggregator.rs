@@ -62,11 +62,11 @@ pub fn update_analytics(db: &ProxyDB, entry: &serde_json::Value) {
                 }
             }
 
-            inc(&mut security["top_attack_ips"], &ip);
+            inc(&mut security["top_attack_ips"], ip);
             inc(&mut security["top_target_urls"], &url);
 
             if let Some(geo) = security.get_mut("geo") {
-                inc(&mut geo["attackers_by_country"], &country);
+                inc(&mut geo["attackers_by_country"], country);
             }
         }
 
@@ -85,11 +85,11 @@ pub fn update_analytics(db: &ProxyDB, entry: &serde_json::Value) {
                 }
             }
 
-            inc(&mut security["top_attack_ips"], &ip);
+            inc(&mut security["top_attack_ips"], ip);
             inc(&mut security["top_target_urls"], &url);
 
             if let Some(geo) = security.get_mut("geo") {
-                inc(&mut geo["attackers_by_country"], &country);
+                inc(&mut geo["attackers_by_country"], country);
             }
         }
     }

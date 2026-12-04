@@ -21,8 +21,8 @@ struct SetupRequest {
 
 pub fn router(_state: Arc<AppState>) -> Router<Arc<AppState>> {
     Router::new()
-        .route("/", get(init_page))
-        .route("/api/setup", post(api_setup))
+        .route("/init", get(init_page))
+        .route("/init/api/setup", post(api_setup))
 }
 
 async fn init_page(State(state): State<Arc<AppState>>) -> Response {

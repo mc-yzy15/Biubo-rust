@@ -78,10 +78,6 @@ pub fn decompress_json(data: &[u8]) -> serde_json::Value {
     }
 }
 
-pub fn decode_content(content: &[u8], encoding: &str) -> Vec<u8> {
-    decode_content_with_limit(content, encoding, usize::MAX).unwrap_or_default()
-}
-
 /// Decode request content while bounding the decompressed output size.
 ///
 /// Malformed/unsupported encodings preserve the legacy behavior of passing

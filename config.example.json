@@ -1,0 +1,22 @@
+{
+  "WAF_PORT": 8080,
+  "CORS_ORIGINS": [],
+  "PROXY_MAP": {
+    "app.example.com": "http://127.0.0.1:3000"
+  },
+  "TRUST_PRIVATE_BACKENDS": true,
+  "DASHBOARD_PATH": "/biubo-cgi",
+  "LLM_MODEL": "qwen-plus",
+  "LLM_BASE_URL": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+  "STORAGE_DRIVER": "msgpack",
+  "STORAGE_REDIS_URL": "",
+  "STORAGE_POSTGRES_URL": "",
+  "SSL_ENABLED": false,
+  "SSL_DOMAINS": [],
+  "SSL_ACME_EMAIL": "",
+  "SSL_CERT_DIR": "./ssl",
+  "SSL_PORT": 443,
+  "WAF_INTERNAL_API_KEY": "",
+  "WAF_CLUSTER_SHARED_SECRET": "",
+  "WAF_INIT_TOKEN": ""
+}

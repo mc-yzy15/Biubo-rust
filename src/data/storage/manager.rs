@@ -1,5 +1,5 @@
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::sync::LazyLock;
@@ -257,7 +257,7 @@ impl ProxyDB {
     }
 
     /// Create a new ProxyDB at a custom path (used as fallback when normal path fails)
-    pub fn new_with_path(host: &str, host_dir: &PathBuf, settings: &Settings) -> WafResult<Self> {
+    pub fn new_with_path(host: &str, host_dir: &Path, settings: &Settings) -> WafResult<Self> {
         std::fs::create_dir_all(host_dir.join("logs"))?;
 
         let ram_path = host_dir.join("RAM.msgpack");
@@ -265,7 +265,7 @@ impl ProxyDB {
 
         let mut db = ProxyDB {
             host: host.to_string(),
-            host_dir: host_dir.clone(),
+            host_dir: host_dir.to_path_buf(),
             ram: Arc::new(ram),
             log_db: Mutex::new(None),
             log_path: Mutex::new(String::new()),
@@ -688,6 +688,24 @@ impl ProxyDB {
 
     pub fn get_log_db(&self) -> Option<Arc<Database>> {
         self.log_db.lock().clone()
+    }
+
+    /// List available log dates (UTC) for this host, newest first. Dates are
+    /// derived from the per-day msgpack files under `<host>/logs/`.
+    pub fn list_log_dates(&self) -> Vec<String> {
+        let logs_dir = self.host_dir.join("logs");
+        let mut dates = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(&logs_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if let Some(stem) = name.strip_suffix(".msgpack") {
+                    dates.push(stem.to_string());
+                }
+            }
+        }
+        dates.sort();
+        dates.reverse();
+        dates
     }
 
     pub fn get_ban_record(&self, ip: &str) -> Option<serde_json::Value> {

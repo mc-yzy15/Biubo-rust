@@ -90,15 +90,25 @@ struct BanRequest {
     expire: Option<u32>,
 }
 
-pub fn router(_state: Arc<AppState>) -> Router<Arc<AppState>> {
+/// Endpoints that must be reachable without any credential: liveness/readiness
+/// probes, the injected beacon script and browser-side telemetry callbacks
+/// (keyed by unguessable request_id, no secrets exposed).
+pub fn public_router(_state: Arc<AppState>) -> Router<Arc<AppState>> {
     Router::new()
         .route("/health", get(health_check))
         .route("/ready", get(ready_check))
-        .route("/runtime", get(runtime_status))
-        .route("/metrics", get(metrics_handler))
         .route("/scripts/biubo/beacon.js", get(beacon))
         .route("/handle/biubo/greeting", post(greeting))
         .route("/handle/biubo/screen", post(receive_screen_data))
+}
+
+/// Data and management endpoints. Served both at the root path and nested
+/// under `dashboard_path`; the auth middleware accepts either the internal
+/// API key or a dashboard session cookie.
+pub fn data_router(_state: Arc<AppState>) -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/runtime", get(runtime_status))
+        .route("/metrics", get(metrics_handler))
         .route("/info/biubo/system", get(system_info))
         .route("/info/biubo/waf", get(waf_info))
         .route("/info/biubo/setting", post(waf_setting))
@@ -106,6 +116,7 @@ pub fn router(_state: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/api/biubo/ipinfo", get(ipinfo))
         .route("/api/biubo/geocode", get(geocode))
         .route("/info/biubo/log", get(waf_log))
+        .route("/info/biubo/log/files", get(waf_log_files))
         .route("/info/biubo/rrweb", get(waf_rrweb))
         .route("/info/biubo/search", get(waf_search))
         .route("/info/biubo/blacklist", get(waf_blacklist))
@@ -476,8 +487,23 @@ async fn waf_log(State(_state): State<Arc<AppState>>, Query(query): Query<DateQu
     .into_response()
 }
 
-fn log_matches_type(log: &Value, filter: &str) -> bool {
-    let log_type = log
+async fn waf_log_files(
+    State(_state): State<Arc<AppState>>,
+    Query(query): Query<HostQuery>,
+) -> Response {
+    let host = query.host.unwrap_or_default();
+    if host.is_empty() {
+        return Json(ApiResponse::<()>::error("host required")).into_response();
+    }
+
+    let db = get_db(&host);
+    Json(ApiResponse::success(serde_json::json!({
+        "dates": db.list_log_dates(),
+    })))
+    .into_response()
+}
+
+fn log_matches_type(log: &Value, filter: &str) -> bool {    let log_type = log
         .get("type")
         .and_then(Value::as_str)
         .unwrap_or_default()

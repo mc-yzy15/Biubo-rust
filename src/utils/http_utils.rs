@@ -16,28 +16,40 @@ pub static STRIP_RESP_HEADERS: &[&str] = &[
     "transfer-encoding",
     "upgrade",
     "content-length",
-    "content-encoding",
+    // NOTE: content-encoding is intentionally NOT stripped. reqwest decodes
+    // the encodings it negotiated (gzip/brotli/deflate) and removes the
+    // header itself; any encoding it did not decode must reach the client
+    // together with its Content-Encoding header so the browser can decode it.
     "server",
     "x-powered-by",
 ];
 
+/// Resolve the client identity for rate limiting, bans and logging.
+///
+/// Trust model: header-based extraction (CF-Connecting-IP / X-Real-IP /
+/// X-Forwarded-For) is only honored when the direct peer (`remote_addr`) is
+/// inside `trusted_proxies`. With no trusted proxies configured the socket
+/// address is the only accepted identity — otherwise any client could forge
+/// the headers and escape rate limiting or bans entirely.
 pub fn get_client_ip_with_trust(
     headers: &axum::http::HeaderMap,
     config: &IpHeaderConfig,
     remote_addr: &str,
 ) -> String {
+    // An empty identity would collapse every request into one shared rate
+    // limit/ban bucket; the socket address is always a valid fallback.
     if !config.state {
-        return String::new();
+        return remote_addr.to_string();
     }
 
-    let is_trusted = if config.trusted_proxies.is_empty() {
-        true
-    } else {
-        config
-            .trusted_proxies
-            .iter()
-            .any(|cidr| is_ip_in_range(remote_addr, cidr))
-    };
+    if config.trusted_proxies.is_empty() {
+        return remote_addr.to_string();
+    }
+
+    let is_trusted = config
+        .trusted_proxies
+        .iter()
+        .any(|cidr| is_ip_in_range(remote_addr, cidr));
 
     if !is_trusted {
         return remote_addr.to_string();
@@ -194,5 +206,79 @@ pub async fn get_ip_reputation(ip: &str) -> bool {
             tracing::warn!("get_ip_reputation failed for {}: {}", ip, e);
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::settings::IpHeaderConfig;
+
+    fn config(state: bool, trusted: &[&str]) -> IpHeaderConfig {
+        IpHeaderConfig {
+            state,
+            order: vec![
+                "CF-Connecting-IP".to_string(),
+                "X-Real-IP".to_string(),
+                "X-Forwarded-For".to_string(),
+            ],
+            trusted_proxies: trusted.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    fn headers(pairs: &[(&str, &str)]) -> axum::http::HeaderMap {
+        let mut map = axum::http::HeaderMap::new();
+        for (k, v) in pairs {
+            map.insert(
+                axum::http::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                axum::http::HeaderValue::from_str(v).unwrap(),
+            );
+        }
+        map
+    }
+
+    #[test]
+    fn forged_headers_are_ignored_without_trusted_proxies() {
+        let cfg = config(true, &[]);
+        let hdrs = headers(&[("CF-Connecting-IP", "6.6.6.6"), ("X-Real-IP", "7.7.7.7")]);
+        // Regression: an empty trusted_proxies list used to trust every
+        // client-supplied header, letting attackers escape rate limits.
+        assert_eq!(
+            get_client_ip_with_trust(&hdrs, &cfg, "203.0.113.9"),
+            "203.0.113.9"
+        );
+    }
+
+    #[test]
+    fn headers_are_used_only_for_trusted_proxies() {
+        let cfg = config(true, &["10.0.0.0/8"]);
+        let hdrs = headers(&[("CF-Connecting-IP", "6.6.6.6")]);
+
+        // Peer inside the trusted range -> honor the header.
+        assert_eq!(get_client_ip_with_trust(&hdrs, &cfg, "10.1.2.3"), "6.6.6.6");
+        // Peer outside the trusted range -> socket address only.
+        assert_eq!(
+            get_client_ip_with_trust(&hdrs, &cfg, "203.0.113.9"),
+            "203.0.113.9"
+        );
+    }
+
+    #[test]
+    fn disabled_state_falls_back_to_socket_address() {
+        let cfg = config(false, &["10.0.0.0/8"]);
+        let hdrs = headers(&[("CF-Connecting-IP", "6.6.6.6")]);
+        // Regression: state=false used to return an empty identity, which
+        // collapsed all clients into one shared rate-limit bucket.
+        assert_eq!(
+            get_client_ip_with_trust(&hdrs, &cfg, "203.0.113.9"),
+            "203.0.113.9"
+        );
+    }
+
+    #[test]
+    fn x_forwarded_for_takes_first_hop() {
+        let cfg = config(true, &["10.0.0.0/8"]);
+        let hdrs = headers(&[("X-Forwarded-For", "6.6.6.6, 10.1.2.3")]);
+        assert_eq!(get_client_ip_with_trust(&hdrs, &cfg, "10.1.2.3"), "6.6.6.6");
     }
 }

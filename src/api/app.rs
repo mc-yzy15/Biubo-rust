@@ -111,12 +111,13 @@ fn build_app_internal(
     let waf_api_routes = routes::waf_api::router(state.clone());
     let waf_events_route = routes::waf_events::websocket_events_handler(state.clone());
 
-    let internal_state = state.clone();
-    let internal_routes = Router::new()
-        .merge(routes::internal::router(state.clone()))
+    let internal_public_routes = routes::internal::public_router(state.clone());
+    let internal_data_state = state.clone();
+    let internal_data_routes = Router::new()
+        .merge(routes::internal::data_router(state.clone()))
         .layer(from_fn(
             move |req: axum::http::Request<axum::body::Body>, next: axum::middleware::Next| {
-                let state = internal_state.clone();
+                let state = internal_data_state.clone();
                 async move {
                     internal_api_auth_middleware(
                         axum::extract::State(state),
@@ -201,18 +202,55 @@ fn build_app_internal(
             ))
     };
 
-    Router::new()
-        .merge(internal_routes)
-        .merge(dashboard_public_routes)
-        .merge(dashboard_protected_with_auth)
+    let app = Router::new()
+        .merge(internal_public_routes)
+        .merge(internal_data_routes.clone())
+        .merge(dashboard_public_routes.clone())
+        .merge(dashboard_protected_with_auth.clone())
         .merge(init_routes)
         .merge(proxy_routes)
         .merge(cluster_routes)
         .nest("/api/waf/v1", waf_api_with_auth)
-        .merge(waf_events_route)
-        .layer(CompressionLayer::new())
+        .merge(waf_events_route);
+
+    // Mirror the dashboard-facing routes under dashboard_path (default
+    // /biubo-cgi): the dashboard frontend and the injected beacon script
+    // address everything through this prefix. Proxy catch-all, cluster and
+    // WAF API routes stay root-only.
+    let dashboard_path = {
+        let p = settings.read().dashboard_path.trim_end_matches('/').to_string();
+        if p.is_empty() || p == "/" {
+            None
+        } else {
+            Some(p)
+        }
+    };
+    let app = match dashboard_path {
+        Some(path) => {
+            let bundle = Router::new()
+                .merge(routes::internal::public_router(state.clone()))
+                .merge(internal_data_routes)
+                .merge(dashboard_public_routes)
+                .merge(dashboard_protected_with_auth)
+                .merge(routes::init::router(state.clone()));
+            app.nest(&path, bundle)
+        }
+        None => app,
+    };
+
+    app.layer(CompressionLayer::new())
         .layer(TraceLayer::new_for_http())
         .layer(cors)
+        .layer(
+            // Hard ceiling on handler processing time (upstream forwarding
+            // itself is capped at 30s in the forwarder). Note this does not
+            // cover slow header reads; deploy behind a proxy or use a
+            // TCP-level guard against slowloris for that.
+            tower_http::timeout::TimeoutLayer::with_status_code(
+                axum::http::StatusCode::GATEWAY_TIMEOUT,
+                std::time::Duration::from_secs(60),
+            ),
+        )
         .with_state(state)
 }
 

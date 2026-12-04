@@ -152,7 +152,7 @@ async fn concurrent_setup_requests_only_initialize_once() {
     let request = || {
         Request::builder()
             .method("POST")
-            .uri("/api/setup")
+            .uri("/init/api/setup")
             .header("content-type", "application/json")
             .header("x-init-token", "one-time-init-token")
             .body(Body::from(
@@ -193,6 +193,9 @@ async fn reverse_proxy_forwards_common_methods_and_rejects_tunnel_methods() {
         let mut guard = settings.write();
         let mut updated = (**guard).clone();
         updated.initialized = true;
+        // Strict SSRF mode: the private upstream must be rejected after
+        // dispatch, distinguishing a forwarded request from a router 404/405.
+        updated.trust_private_backends = false;
         updated
             .proxy_map
             .insert(host.clone(), "http://127.0.0.1".to_string());

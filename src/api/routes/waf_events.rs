@@ -125,11 +125,10 @@ impl EventBroadcaster {
             return true;
         }
 
-        if has_events {
-            if event.is_stats_related() || event.is_cluster_related() {
+        if has_events
+            && (event.is_stats_related() || event.is_cluster_related()) {
                 return true;
             }
-        }
 
         false
     }

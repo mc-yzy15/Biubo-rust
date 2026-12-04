@@ -277,6 +277,18 @@ mod tests {
     #[tokio::test]
     async fn test_receive_config_update_settings() {
         let settings = create_test_settings();
+        // receive_config_update("settings") persists the config; point
+        // project_root at a temp dir so the test never touches the repo's
+        // config.json.
+        let temp_root =
+            std::env::temp_dir().join(format!("biubo-sync-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_root).unwrap();
+        {
+            let mut guard = settings.write();
+            let mut s = (**guard).clone();
+            s.project_root = temp_root.clone();
+            *guard = Arc::new(s);
+        }
         let manager = Arc::new(ClusterManager::new(settings.clone()));
         let sync = ConfigSync {
             manager: manager.clone(),
@@ -308,6 +320,9 @@ mod tests {
             "http://backend:80"
         );
         assert_eq!(settings_read.dashboard_path, "/admin");
+        drop(settings_read);
+
+        let _ = std::fs::remove_dir_all(&temp_root);
     }
 
     #[tokio::test]

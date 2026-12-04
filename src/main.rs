@@ -1,3 +1,6 @@
+// mimalloc is excluded on musl targets (see Cargo.toml); they use the
+// default Rust allocator so static builds need no C toolchain.
+#[cfg(not(target_env = "musl"))]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
@@ -338,7 +341,9 @@ async fn main() {
         {
             tracing::error!("Server error: {}", e);
         }
+        tracing::info!("Server stopped; flushing pending logs and storage...");
         crate::data::storage::manager::flush_all().await;
+        tracing::info!("Storage flushed; exiting.");
     }
 
     #[cfg(not(feature = "ssl-support"))]
@@ -363,7 +368,9 @@ async fn main() {
         {
             tracing::error!("Server error: {}", e);
         }
+        tracing::info!("Server stopped; flushing pending logs and storage...");
         crate::data::storage::manager::flush_all().await;
+        tracing::info!("Storage flushed; exiting.");
     }
 }
 

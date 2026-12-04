@@ -1,0 +1,9 @@
+[package]
+name = "ee-audit"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Placeholder so the public repository can resolve the Cargo manifest.
+# The real implementation lives outside the public repository; a local
+# checkout of the Commercial Edition replaces this directory verbatim.

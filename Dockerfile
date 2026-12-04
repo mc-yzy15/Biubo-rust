@@ -1,4 +1,8 @@
-FROM --platform=$BUILDPLATFORM rust:1-slim AS builder
+# NOTE: no --platform=$BUILDPLATFORM here. With buildx multi-arch builds the
+# builder must run in the TARGET platform (via QEMU) so the runtime stage
+# receives a matching binary; pinning the builder to the host platform shipped
+# amd64 binaries inside arm64 images.
+FROM rust:1-slim AS builder
 
 WORKDIR /app
 

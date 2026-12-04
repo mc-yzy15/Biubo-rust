@@ -8,7 +8,7 @@ use crate::core::security::challenge::{
 use crate::core::security::rate_limit::{check_cc_attack, check_rate_limit, BlockReason};
 use crate::core::session::manager::{build_log_entry, create_session};
 use crate::data::storage::manager::get_db;
-use crate::services::proxy::forwarder::forward_request;
+use crate::services::proxy::forwarder::{forward_request, ForwardBody};
 use crate::utils::http_utils::{get_client_ip_with_trust, is_static_resource};
 use axum::body::Body;
 use axum::extract::State;
@@ -69,8 +69,23 @@ async fn reverse_proxy(
         upload_allowed_extensions,
         challenge_secret,
         content_encoding,
+        dashboard_path,
     ) = {
         let settings = state.settings.read();
+
+        // Setup gate: until the instance is initialized, everything except the
+        // init page/api and static assets is redirected to the init wizard.
+        // Runs before host lookup so a fresh install (empty proxy_map) still
+        // reaches the setup UI.
+        if !settings.is_initialized() {
+            let p = req.uri().path().to_string();
+            if !p.starts_with("/init")
+                && !is_static_resource(&req.uri().to_string(), &settings.static_extensions)
+            {
+                METRICS.record_latency(_request_start.elapsed());
+                return Redirect::temporary("/init").into_response();
+            }
+        }
 
         let host = req
             .headers()
@@ -83,7 +98,10 @@ async fn reverse_proxy(
             Some(t) => t.clone(),
             None => {
                 METRICS.record_latency(_request_start.elapsed());
-                return Html(state.error_pages.get("404").cloned().unwrap_or_default())
+                return (
+                    StatusCode::NOT_FOUND,
+                    Html(state.error_pages.get("404").cloned().unwrap_or_default()),
+                )
                     .into_response();
             }
         };
@@ -117,16 +135,6 @@ async fn reverse_proxy(
             db.is_whitelisted(&client_ip)
         };
 
-        if !settings.is_initialized() {
-            let p = req.uri().path().to_string();
-            if !p.starts_with("/init")
-                && !is_static_resource(&req.uri().to_string(), &settings.static_extensions)
-            {
-                METRICS.record_latency(_request_start.elapsed());
-                return Redirect::temporary("/init/").into_response();
-            }
-        }
-
         let path = req.uri().path().to_string();
         let query_string = req.uri().query().map(String::from);
         let method = req.method().clone();
@@ -148,6 +156,10 @@ async fn reverse_proxy(
         let upload_max_size = settings.upload_max_size;
         let upload_allowed_extensions = settings.upload_allowed_extensions.clone();
         let challenge_secret = settings.challenge_secret.clone();
+        let dashboard_path = settings
+            .dashboard_path
+            .trim_end_matches('/')
+            .to_string();
 
         drop(settings);
 
@@ -169,6 +181,7 @@ async fn reverse_proxy(
             upload_allowed_extensions,
             challenge_secret,
             content_encoding,
+            dashboard_path,
         )
     };
 
@@ -222,7 +235,11 @@ async fn reverse_proxy(
 
     if proxy_status == "off" {
         METRICS.record_latency(_request_start.elapsed());
-        return Html(state.error_pages.get("404").cloned().unwrap_or_default()).into_response();
+        return (
+            StatusCode::NOT_FOUND,
+            Html(state.error_pages.get("404").cloned().unwrap_or_default()),
+        )
+            .into_response();
     }
 
     if proxy_status != "pass" && !is_whitelisted {
@@ -382,27 +399,28 @@ async fn reverse_proxy(
                 &cookies,
                 &decoded_body,
                 &args_map,
-                &**s,
+                &s,
                 &host,
             )
         };
 
-        if state.async_detection_queue.is_some() && detection.detection_type == "normal" {
-            let task = DetectionTask {
-                request_id: request_id.clone(),
-                host: host.clone(),
-                url: path.clone(),
-                method: method.as_str().to_string(),
-                headers: Arc::new(headers.clone()),
-                cookies: Arc::new(cookies.clone()),
-                body: Arc::new(decoded_body.clone()),
-                // Detection has finished reading args_map, so transfer ownership
-                // into the task rather than cloning every query key and value.
-                args: Arc::new(args_map),
-            };
+        if detection.detection_type == "normal" {
+            if let Some(queue) = state.async_detection_queue.as_ref() {
+                let task = DetectionTask {
+                    request_id: request_id.clone(),
+                    host: host.clone(),
+                    url: path.clone(),
+                    method: method.as_str().to_string(),
+                    headers: Arc::new(headers.clone()),
+                    cookies: Arc::new(cookies.clone()),
+                    body: Arc::new(decoded_body.clone()),
+                    // Detection has finished reading args_map, so transfer ownership
+                    // into the task rather than cloning every query key and value.
+                    args: Arc::new(args_map),
+                };
 
-            let queue = state.async_detection_queue.as_ref().unwrap();
-            let _ = queue.submit(task).await;
+                let _ = queue.submit(task).await;
+            }
         }
 
         if detection.detection_type != "normal" {
@@ -485,27 +503,37 @@ async fn reverse_proxy(
         .map(|(_, v)| v.clone())
         .unwrap_or_default();
 
-    let mut final_content = forward_result.content;
-    if content_type.contains("text/html") {
-        final_content = inject_beacon(&final_content, &request_id);
-    }
-
     let mut response = Response::builder().status(forward_result.status);
     for (key, value) in &forward_result.headers {
-        if key.eq_ignore_ascii_case("content-length")
-            || key.eq_ignore_ascii_case("content-encoding")
-        {
+        // content-length is always wrong after WAF processing (body may be
+        // re-compressed by the CompressionLayer); content-encoding is kept so
+        // encodings reqwest did not decode pass through decodable.
+        if key.eq_ignore_ascii_case("content-length") {
             continue;
         }
         response = response.header(key.as_str(), value.as_str());
     }
+
+    let body_result = match forward_result.body {
+        ForwardBody::Buffered(content) => {
+            let mut final_content = content;
+            if content_type.contains("text/html") {
+                final_content = inject_beacon(&final_content, &request_id, &dashboard_path);
+            }
+            response.body(Body::from(final_content))
+        }
+        ForwardBody::Streaming(upstream) => {
+            // Large or non-HTML responses stream through unbuffered.
+            response.body(Body::from_stream(upstream.bytes_stream()))
+        }
+    };
 
     METRICS
         .requests_passed
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     METRICS.record_latency(_request_start.elapsed());
 
-    match response.body(Body::from(final_content)) {
+    match body_result {
         Ok(resp) => resp,
         Err(e) => {
             tracing::error!("Failed to build response: {}", e);
@@ -601,10 +629,13 @@ fn check_file_security(
 
     let body_str = String::from_utf8_lossy(body);
     for filename in extract_filenames_from_multipart(&body_str) {
+        // The allowlist stores dotted lowercase extensions (".jpg"); normalize
+        // the extracted extension the same way before comparing, otherwise
+        // every legitimate upload with a filename is rejected.
         let ext = std::path::Path::new(&filename)
             .extension()
             .and_then(|e| e.to_str())
-            .map(|e| e.to_lowercase())
+            .map(|e| format!(".{}", e.to_lowercase()))
             .unwrap_or_default();
         if !ext.is_empty() && !upload_allowed_extensions.contains(&ext) {
             return (false, format!("forbidden_extension:{}", ext));
@@ -628,15 +659,17 @@ fn extract_filenames_from_multipart(body: &str) -> Vec<String> {
     filenames
 }
 
-fn inject_beacon(content: &[u8], request_id: &str) -> Vec<u8> {
+fn inject_beacon(content: &[u8], request_id: &str, dashboard_path: &str) -> Vec<u8> {
     let html = String::from_utf8_lossy(content);
     if !html.contains("<body") {
         return content.to_vec();
     }
 
+    // Serve the beacon through the dashboard route prefix so the browser hits
+    // the WAF's own handler instead of proxying the path to the upstream.
     let beacon_script = format!(
-        r#"<script src="/biubo-cgi/scripts/biubo/beacon.js" data-request-id="{}"></script>"#,
-        request_id
+        r#"<script src="{}/scripts/biubo/beacon.js" data-request-id="{}"></script>"#,
+        dashboard_path, request_id
     );
 
     if let Some(pos) = html.rfind("</body>") {
@@ -724,4 +757,88 @@ pub fn start_strike_gc_worker() {
         let now = std::time::Instant::now();
         STRIKE_COUNTER.retain(|_, (_, instant)| now.duration_since(*instant).as_secs() < 3600);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn allowed() -> std::collections::HashSet<String> {
+        ["jpg", "png", "zip", "gz"]
+            .iter()
+            .map(|e| format!(".{}", e))
+            .collect()
+    }
+
+    fn multipart_with(filename: &str) -> Vec<u8> {
+        format!(
+            "--boundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{}\"\r\n\r\nDATA\r\n--boundary--\r\n",
+            filename
+        )
+        .into_bytes()
+    }
+
+    #[test]
+    fn upload_extension_matching_is_dotted_and_case_insensitive() {
+        let allow = allowed();
+        let max = 1024 * 1024;
+        let multipart_headers = |ct: &str| {
+            let mut h = HashMap::new();
+            h.insert("content-type".to_string(), ct.to_string());
+            h
+        };
+
+        // Legitimate uploads must pass (regression: dotted allowlist vs bare
+        // extension comparison rejected every named file).
+        assert!(check_file_security(
+            &multipart_with("photo.jpg"),
+            &multipart_headers("multipart/form-data; boundary=boundary"),
+            max,
+            &allow
+        )
+        .0);
+        assert!(check_file_security(
+            &multipart_with("PHOTO.JPG"),
+            &multipart_headers("multipart/form-data; boundary=boundary"),
+            max,
+            &allow
+        )
+        .0);
+        assert!(check_file_security(
+            &multipart_with("a.tar.gz"),
+            &multipart_headers("multipart/form-data; boundary=boundary"),
+            max,
+            &allow
+        )
+        .0);
+
+        // Dangerous extensions must be rejected.
+        let (safe, msg) = check_file_security(
+            &multipart_with("evil.exe"),
+            &multipart_headers("multipart/form-data; boundary=boundary"),
+            max,
+            &allow,
+        );
+        assert!(!safe);
+        assert!(msg.contains("forbidden_extension:.exe"));
+
+        // Files without an extension are not extension-blocked.
+        assert!(check_file_security(
+            &multipart_with("README"),
+            &multipart_headers("multipart/form-data; boundary=boundary"),
+            max,
+            &allow
+        )
+        .0);
+
+        // Oversized bodies are rejected regardless of extension.
+        let big = vec![b'x'; (max + 1) as usize];
+        assert!(!check_file_security(
+            &big,
+            &multipart_headers("multipart/form-data; boundary=boundary"),
+            max,
+            &allow
+        )
+        .0);
+    }
 }

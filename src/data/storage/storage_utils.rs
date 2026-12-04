@@ -13,8 +13,7 @@ pub fn write_to_disk(
     data: &HashMap<String, serde_json::Value>,
     path: &Path,
 ) -> std::io::Result<()> {
-    let encoded =
-        rmp_serde::to_vec(data).map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+    let encoded = rmp_serde::to_vec(data).map_err(std::io::Error::other)?;
     let tmp_path = path.with_extension("tmp");
     {
         let mut file = fs::File::create(&tmp_path)?;

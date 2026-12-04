@@ -3,6 +3,7 @@
 .vscode/
 .claude/
 .agent/
+.zcode/
 AGENT.md
 CLAUDE.md
 AGENTS.md
@@ -13,7 +14,8 @@ AGENTS.md
 /target/
 **/*.rs.bk
 *.pdb
-Cargo.lock
+# NOTE: Cargo.lock is committed (binary/application crate): reproducible
+# builds, Docker COPY support and correct CI cache keys depend on it.
 
 # Frontend
 frontend/node_modules/
@@ -39,9 +41,6 @@ coverage/
 Thumbs.db
 desktop.ini
 
-# Docker
-.dockerignore
-
 # Debug
 *.log
 npm-debug.log*
@@ -54,5 +53,20 @@ pnpm-debug.log*
 .env.local
 .env.*.local
 
-# Commercial Edition (NEVER push to public remote)
-commercial/
+# Runtime configuration (secrets & machine-specific paths; ships as
+# config.example.json instead)
+/config.json
+
+# Runtime data directory (also created by some integration tests)
+/data/
+
+# Commercial Edition (NEVER push real sources to public remote)
+# The ee-* directories contain commitable placeholders (empty stub crates)
+# so the manifest resolves in the public repository; a local Commercial
+# Edition checkout replaces them verbatim.
+commercial/*
+!commercial/ee-license
+!commercial/ee-core
+!commercial/ee-rules
+!commercial/ee-tenant
+!commercial/ee-audit

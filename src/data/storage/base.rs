@@ -222,13 +222,12 @@ fn ensure_parent_dir(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn init_state(
-    path: &Path,
-) -> std::io::Result<(
-    Arc<Mutex<HashMap<String, serde_json::Value>>>,
-    Arc<AtomicBool>,
-    Arc<AtomicBool>,
-)> {
+/// Shared in-memory key/value state protected by a mutex.
+type SharedStateMap = Arc<Mutex<HashMap<String, serde_json::Value>>>;
+/// Cooperative shutdown flag shared between storage workers.
+type StopFlag = Arc<AtomicBool>;
+
+fn init_state(path: &Path) -> std::io::Result<(SharedStateMap, StopFlag, StopFlag)> {
     let data = if path.exists() {
         match fs::read(path) {
             Ok(buf) if !buf.is_empty() => rmp_serde::from_slice(&buf).unwrap_or_default(),
@@ -283,7 +282,7 @@ fn spawn_flusher_thread(
                 }
             }
         })
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))
+        .map_err(std::io::Error::other)
 }
 
 impl Drop for Database {

@@ -25,13 +25,41 @@ static JSON_OBJECT_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\{.*?\}").expect("JSON object regex pattern is a safe literal"));
 
 static MULTIPART_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)(filename="[^"]*".*?\r?\n\r?\n)([\s\S]{64})([\s\S]+?)(?=\r?\n--|$)"#)
-        .expect("multipart form-data regex pattern is a safe literal")
+    // The old pattern used a look-ahead (?=...) which the `regex` crate does
+    // not support (it panicked on first use). Equivalent rewrite: consume the
+    // next boundary into group 3 and put it back in the replacement.
+    Regex::new(r#"(?is)(filename="[^"]*".*?\r?\n\r?\n)([\s\S]{64})[\s\S]*?(\r?\n--|$)"#)
+        .expect("multipart truncation regex is a valid pattern")
 });
 
-static REPEAT_CHAR_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(.)\1{64,}").expect("repeated char regex pattern is a safe literal")
-});
+/// Collapse runs of the same character (65+) into a marker. Replaces the old
+/// `(.)\1{64,}` regex, which used a backreference the `regex` crate does not
+/// support (it panicked on first use). Character-level (not byte-level) to
+/// stay consistent with the previous Unicode semantics.
+fn compress_repeated_runs(s: &str) -> String {
+    const RUN_THRESHOLD: usize = 65;
+
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        let mut run = 1usize;
+        while chars.peek() == Some(&c) {
+            chars.next();
+            run += 1;
+        }
+        if run >= RUN_THRESHOLD {
+            for _ in 0..3 {
+                out.push(c);
+            }
+            out.push_str("...<Repeated Padding Removed>");
+        } else {
+            for _ in 0..run {
+                out.push(c);
+            }
+        }
+    }
+    out
+}
 
 /// URL 前缀白名单：匹配这些前缀的请求直接放行，不进入检测流程
 const URL_PREFIX_WHITELIST: &[&str] = &[
@@ -142,7 +170,13 @@ impl DetectionResult {
 struct HostCompiledRules {
     hash: String,
     compiled: Arc<HashMap<String, Regex>>,
+    /// Last time the cache entry was verified against the stored rule JSON.
+    checked_at: std::time::Instant,
 }
+
+/// How often compiled rules are re-validated against the stored JSON. In
+/// between, the hot path is a pure cache hit with no JSON clone.
+const RULES_RECHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
 static DETECTION_CACHE: once_cell::sync::Lazy<MokaCache<String, DetectionResult>> =
     once_cell::sync::Lazy::new(|| {
@@ -215,11 +249,13 @@ fn get_global_rule_engine() -> Option<Arc<RuleEngine>> {
 struct CacheStats {
     compiled_cache_hits: AtomicU64,
     compiled_cache_misses: AtomicU64,
+    rule_compile_failures: AtomicU64,
 }
 
 static CACHE_STATS: LazyLock<CacheStats> = LazyLock::new(|| CacheStats {
     compiled_cache_hits: AtomicU64::new(0),
     compiled_cache_misses: AtomicU64::new(0),
+    rule_compile_failures: AtomicU64::new(0),
 });
 
 #[cfg(feature = "advanced-rules")]
@@ -253,7 +289,7 @@ fn handle_advanced_rule_matches(
         let request_count = ADVANCED_RULES_SHADOW_REQUESTS.fetch_add(1, Ordering::Relaxed);
         ADVANCED_RULES_SHADOW_RULE_HITS.fetch_add(rule_matches.len() as u64, Ordering::Relaxed);
         // Keep audit volume bounded even when a matching rule is hot.
-        if request_count % 1_000 == 0 {
+        if request_count.is_multiple_of(1_000) {
             tracing::debug!("Advanced rule shadow matches observed (sampled)");
         }
         None
@@ -329,33 +365,86 @@ const LLM_USER_PROMPT_TEMPLATE: &str = r#"## Current Request
 Analyze the above request and return ONLY a JSON object as specified in your instructions."#;
 
 pub fn get_host_rules(host: &str) -> Arc<HashMap<String, Regex>> {
+    // Fast path: cached compiled rules are re-validated against the stored
+    // rule JSON at most once per recheck interval; in between this is a pure
+    // cache hit with no full-JSON clone on the request path.
+    if let Some(host_cache) = HOST_COMPILED_RULES.get(host) {
+        if host_cache.checked_at.elapsed() < RULES_RECHECK_INTERVAL {
+            CACHE_STATS
+                .compiled_cache_hits
+                .fetch_add(1, Ordering::Relaxed);
+            return host_cache.compiled.clone();
+        }
+
+        let (waf_rules, rule_hash) = load_host_rule_hash(host);
+        if rule_hash == host_cache.hash {
+            // Unchanged: slide the recheck window and keep serving the cache.
+            HOST_COMPILED_RULES.insert(
+                host.to_string(),
+                HostCompiledRules {
+                    hash: rule_hash,
+                    compiled: Arc::clone(&host_cache.compiled),
+                    checked_at: std::time::Instant::now(),
+                },
+            );
+            CACHE_STATS
+                .compiled_cache_hits
+                .fetch_add(1, Ordering::Relaxed);
+            return host_cache.compiled.clone();
+        }
+
+        CACHE_STATS
+            .compiled_cache_misses
+            .fetch_add(1, Ordering::Relaxed);
+        let compiled = compile_host_rules(host, &waf_rules, Some(&host_cache.compiled));
+        let compiled_arc = Arc::new(compiled);
+        HOST_COMPILED_RULES.insert(
+            host.to_string(),
+            HostCompiledRules {
+                hash: rule_hash,
+                compiled: Arc::clone(&compiled_arc),
+                checked_at: std::time::Instant::now(),
+            },
+        );
+        return compiled_arc;
+    }
+
+    CACHE_STATS
+        .compiled_cache_misses
+        .fetch_add(1, Ordering::Relaxed);
+    let (waf_rules, rule_hash) = load_host_rule_hash(host);
+    let compiled_arc = Arc::new(compile_host_rules(host, &waf_rules, None));
+    HOST_COMPILED_RULES.insert(
+        host.to_string(),
+        HostCompiledRules {
+            hash: rule_hash,
+            compiled: Arc::clone(&compiled_arc),
+            checked_at: std::time::Instant::now(),
+        },
+    );
+    compiled_arc
+}
+
+fn load_host_rule_hash(host: &str) -> (serde_json::Value, String) {
     let db = get_db(host);
     let security = db.ram_get("security").unwrap_or(serde_json::json!({}));
     let waf_rules = security
         .get("waf_rules")
         .cloned()
         .unwrap_or(serde_json::json!({}));
-
     let rule_hash = compute_rule_hash(&waf_rules);
+    (waf_rules, rule_hash)
+}
 
-    // Fast path: check cache with hash verification
-    if let Some(host_cache) = HOST_COMPILED_RULES.get(host) {
-        if host_cache.hash == rule_hash {
-            CACHE_STATS
-                .compiled_cache_hits
-                .fetch_add(1, Ordering::Relaxed);
-            return host_cache.compiled.clone();
-        }
-        CACHE_STATS
-            .compiled_cache_misses
-            .fetch_add(1, Ordering::Relaxed);
-    } else {
-        CACHE_STATS
-            .compiled_cache_misses
-            .fetch_add(1, Ordering::Relaxed);
-    }
-
-    // Slow path: compile rules
+/// Compile per-category rules. When a category fails to compile, fall back to
+/// the previously compiled version instead of silently disabling the whole
+/// attack class; first-load failures are counted in CACHE_STATS so admins can
+/// see them via the cache-stats endpoint.
+fn compile_host_rules(
+    host: &str,
+    waf_rules: &serde_json::Value,
+    previous: Option<&Arc<HashMap<String, Regex>>>,
+) -> HashMap<String, Regex> {
     let mut compiled = HashMap::new();
     if let Some(obj) = waf_rules.as_object() {
         for (attack_type, patterns) in obj {
@@ -373,29 +462,34 @@ pub fn get_host_rules(host: &str) -> Arc<HashMap<String, Regex>> {
                         compiled.insert(attack_type.clone(), re);
                     }
                     Err(e) => {
-                        tracing::error!(
-                            "Rule compilation failed for host {} category {}: {}",
-                            host,
-                            attack_type,
-                            e
-                        );
+                        CACHE_STATS
+                            .rule_compile_failures
+                            .fetch_add(1, Ordering::Relaxed);
+                        match previous.and_then(|p| p.get(attack_type)) {
+                            Some(prev) => {
+                                tracing::error!(
+                                    "Rule compilation failed for host {} category {} ({}); keeping previous rules",
+                                    host,
+                                    attack_type,
+                                    e
+                                );
+                                compiled.insert(attack_type.clone(), prev.clone());
+                            }
+                            None => {
+                                tracing::error!(
+                                    "Rule compilation failed for host {} category {}: {} — category DISABLED until rules are fixed (see cache-stats rule_compile_failures)",
+                                    host,
+                                    attack_type,
+                                    e
+                                );
+                            }
+                        }
                     }
                 }
             }
         }
     }
-
-    let compiled_arc = Arc::new(compiled);
-
-    HOST_COMPILED_RULES.insert(
-        host.to_string(),
-        HostCompiledRules {
-            hash: rule_hash,
-            compiled: compiled_arc.clone(),
-        },
-    );
-
-    compiled_arc
+    compiled
 }
 
 fn compute_rule_hash(rules: &Value) -> String {
@@ -421,6 +515,10 @@ pub fn get_cache_stats() -> HashMap<String, u64> {
     stats.insert(
         "compiled_cache_misses".to_string(),
         CACHE_STATS.compiled_cache_misses.load(Ordering::Relaxed),
+    );
+    stats.insert(
+        "rule_compile_failures".to_string(),
+        CACHE_STATS.rule_compile_failures.load(Ordering::Relaxed),
     );
     stats
 }
@@ -539,6 +637,7 @@ pub fn cache_key(url: &str, method: &str, data: &str) -> String {
     format!("waf:{:016x}", hasher.finish())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn detect_request(
     url: &str,
     method: &str,
@@ -862,7 +961,7 @@ fn parse_body(body: &[u8], content_type: &str) -> String {
     } else if content_type.contains("multipart/form-data") {
         let raw_str = String::from_utf8_lossy(safe_body).to_string();
         MULTIPART_RE
-            .replace_all(&raw_str, "${1}${2}\n...<Binary File Truncated>\n")
+            .replace_all(&raw_str, "${1}${2}\n...<Binary File Truncated>\n${3}")
             .to_string()
     } else {
         String::from_utf8_lossy(safe_body).to_string()
@@ -878,9 +977,7 @@ fn html_escape_for_prompt(s: &str) -> String {
 }
 
 fn optimize_for_llm(s: &str, limit: usize) -> String {
-    let compressed = REPEAT_CHAR_RE
-        .replace_all(s, "${1}${1}${1}...<Repeated Padding Removed>")
-        .to_string();
+    let compressed = compress_repeated_runs(s);
 
     if compressed.len() <= limit {
         compressed
@@ -949,6 +1046,7 @@ fn extract_json(text: &str) -> Option<Value> {
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn quick_detect_request(
     url: &str,
     method: &str,

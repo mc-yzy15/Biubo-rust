@@ -72,7 +72,7 @@ Stay ahead of the threat. Visualize every incoming attack on a live global map, 
 | **Multi-Host Support**    | Proxy multiple backend services with different rules.                 | ✅     |
 | **Global Attack Map**     | Real-time 3D globe visualization of attack sources.                   | ✅     |
 | **System Monitoring**     | Live CPU, memory, and network stats.                                  | ✅     |
-| **Multi-Arch Support**    | Windows, Linux (x86_64/ARM64/LoongArch), macOS (Intel/Apple Silicon). | ✅     |
+| **Multi-Arch Support**    | Windows (x64/ARM64), Linux (x86_64/ARM64/LoongArch, incl. static musl), macOS (Intel/Apple Silicon), Docker (amd64/arm64). | ✅     |
 | **i18n Support**          | Built-in English and Chinese localization.                            | ✅     |
 
 ---
@@ -148,13 +148,24 @@ On first run, Biubo WAF generates `config.json` in the project root to persist s
 | `SSL_PORT` | HTTPS listen port | `443` |
 | `WAF_LOG_AUTO_DELETE` | Auto-delete old logs | `false` |
 | `WAF_LOG_RETENTION_DAYS` | Log retention days | `30` |
-| `WAF_TRUST_HEADERS` | Trust IP headers from proxies | `true` |
+| `WAF_TRUST_HEADERS` | Trust IP headers from proxies | `true` || `WAF_TRUST_PRIVATE_BACKENDS` | Allow private/loopback upstreams in proxy_map (set `false` to enable strict SSRF blocking) | `true` |
+| `WAF_CONFIG_PATH` | Path to config.json (container volume persistence) | `./config.json` |
 | `WAF_IP_HEADER_ORDER` | IP header extraction order (JSON array) | `["CF-Connecting-IP","X-Real-IP","X-Forwarded-For"]` |
 | `WAF_INTERNAL_API_KEY` | Internal API key | auto-generated |
 | `WAF_CLUSTER_SHARED_SECRET` | Cluster shared secret | auto-generated |
 | `RUST_LOG` | Logging level | `info` |
 
 See [.env.example](.env.example) for the full list.
+
+#### Client IP trust model
+
+Header-based client IP extraction (CF-Connecting-IP / X-Real-IP /
+X-Forwarded-For) is **only** honored when the direct connection peer is inside
+`get_ip_from_headers.trusted_proxies` (CIDR list in `data/RAM.msgpack` security
+settings). With no trusted proxies configured, the socket address is the only
+accepted identity — clients cannot forge headers to escape rate limiting or
+bans. Deployments behind Cloudflare/nginx must add the proxy network ranges to
+`trusted_proxies`.
 
 ---
 

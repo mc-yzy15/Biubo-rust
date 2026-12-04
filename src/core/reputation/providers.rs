@@ -5,6 +5,8 @@ use std::fmt;
 use crate::core::models::ReputationProviderResult;
 
 #[derive(Debug)]
+// Variant names mirror the error source explicitly for log readability.
+#[allow(clippy::enum_variant_names)]
 pub enum ProviderError {
     HttpError(reqwest::Error),
     DnsError(String),

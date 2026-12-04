@@ -57,14 +57,32 @@ const WSGI_FORBIDDEN_HEADERS: &[&str] = &[
     "transfer-encoding",
     "upgrade",
     "content-length",
+    // The WAF always forwards the decoded request body, so the original
+    // body compression header must not leak upstream.
+    "content-encoding",
 ];
 
-pub struct ForwardResult {
-    pub content: Vec<u8>,
-    pub status: u16,
-    pub headers: Vec<(String, String)>,
+/// HTML responses up to this size are buffered so the beacon injection can
+/// rewrite them; anything larger (and all non-HTML responses) streams.
+const INJECT_BUFFER_LIMIT: u64 = 2 * 1024 * 1024;
+
+pub enum ForwardBody {
+    /// Fully buffered body: HTML responses that may receive the beacon
+    /// injection. Bounded by [`INJECT_BUFFER_LIMIT`] when the upstream
+    /// declares its size.
+    Buffered(Vec<u8>),
+    /// Unbuffered passthrough: large files and non-HTML responses never
+    /// occupy request-path memory.
+    Streaming(reqwest::Response),
 }
 
+pub struct ForwardResult {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: ForwardBody,
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn forward_request(
     target_base: &str,
     path: &str,
@@ -90,24 +108,6 @@ pub async fn forward_request(
         query_string.map(|q| format!("?{}", q)).unwrap_or_default()
     );
 
-    let safe_addresses = match resolve_safe_target(&target_url).await {
-        Ok(addresses) => addresses,
-        Err(validation) => {
-            let reason = match validation {
-                UrlValidationResult::PrivateIp => "private IP address".to_string(),
-                UrlValidationResult::Localhost => "localhost".to_string(),
-                UrlValidationResult::LinkLocal => "link-local address".to_string(),
-                UrlValidationResult::Reserved => "reserved address".to_string(),
-                UrlValidationResult::DnsResolvesToPrivate => {
-                    "DNS resolves to private IP".to_string()
-                }
-                UrlValidationResult::InvalidUrl => "invalid URL".to_string(),
-            };
-            tracing::warn!("SSRF attempt blocked: {} -> {}", target_url, reason);
-            return Err(format!("SSRF attempt detected: target URL resolves to {}", reason).into());
-        }
-    };
-
     let mut req_headers = headers.clone();
 
     for key in WSGI_FORBIDDEN_HEADERS {
@@ -121,45 +121,77 @@ pub async fn forward_request(
             }
         }
     }
-    req_headers.insert(
-        "Accept-Encoding".to_string(),
-        "gzip, deflate, br".to_string(),
-    );
+    // NOTE: do not force an Accept-Encoding header. reqwest (with the
+    // gzip/brotli/deflate features) negotiates compression and transparently
+    // decodes responses; the client's own header flows through for encodings
+    // reqwest cannot decode (they pass through with their Content-Encoding
+    // header intact).
 
     let parsed_target = url::Url::parse(&target_url)?;
     let host = parsed_target
         .host_str()
         .ok_or_else(|| "Target URL has no host".to_string())?;
-    let client = if host.parse::<std::net::IpAddr>().is_ok() {
+
+    // SSRF guard. When the operator does not trust private backends, resolve
+    // and classify the target before any connection is made; the validated
+    // address set then pins the outbound client against DNS rebinding.
+    let client = if settings.trust_private_backends {
         HTTP_CLIENT
             .as_ref()
             .cloned()
             .map_err(|e| format!("HTTP client initialization failed: {}", e))?
     } else {
-        if safe_addresses.is_empty() {
-            return Err("DNS target resolved to no addresses".into());
-        }
-        // Key the client by the exact validated DNS result set. If DNS changes,
-        // the new request cannot reuse a client pinned to stale addresses.
-        let cache_key = format!(
-            "{}:{}:{:?}",
-            host.to_ascii_lowercase(),
-            parsed_target.port_or_known_default().unwrap_or_default(),
-            safe_addresses
-        );
-        if let Some(client) = PINNED_HTTP_CLIENTS.get(&cache_key) {
-            client
+        let safe_addresses = match resolve_safe_target(&target_url).await {
+            Ok(addresses) => addresses,
+            Err(validation) => {
+                let reason = match validation {
+                    UrlValidationResult::PrivateIp => "private IP address".to_string(),
+                    UrlValidationResult::Localhost => "localhost".to_string(),
+                    UrlValidationResult::LinkLocal => "link-local address".to_string(),
+                    UrlValidationResult::Reserved => "reserved address".to_string(),
+                    UrlValidationResult::DnsResolvesToPrivate => {
+                        "DNS resolves to private IP".to_string()
+                    }
+                    UrlValidationResult::InvalidUrl => "invalid URL".to_string(),
+                };
+                tracing::warn!("SSRF attempt blocked: {} -> {}", target_url, reason);
+                return Err(
+                    format!("SSRF attempt detected: target URL resolves to {}", reason).into(),
+                );
+            }
+        };
+
+        if host.parse::<std::net::IpAddr>().is_ok() {
+            HTTP_CLIENT
+                .as_ref()
+                .cloned()
+                .map_err(|e| format!("HTTP client initialization failed: {}", e))?
         } else {
-            let client = reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(std::time::Duration::from_secs(30))
-                .connect_timeout(std::time::Duration::from_secs(5))
-                .pool_max_idle_per_host(20)
-                .pool_idle_timeout(std::time::Duration::from_secs(90))
-                .resolve_to_addrs(host, &safe_addresses)
-                .build()?;
-            PINNED_HTTP_CLIENTS.insert(cache_key, client.clone());
-            client
+            if safe_addresses.is_empty() {
+                return Err("DNS target resolved to no addresses".into());
+            }
+            // Key the client by the exact validated DNS result set. If DNS changes,
+            // the new request cannot reuse a client pinned to stale addresses.
+            let cache_key = format!(
+                "{}:{}:{:?}",
+                host.to_ascii_lowercase(),
+                parsed_target.port_or_known_default().unwrap_or_default(),
+                safe_addresses
+            );
+            if let Some(client) = PINNED_HTTP_CLIENTS.get(&cache_key) {
+                client
+            } else {
+                let client = reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .timeout(std::time::Duration::from_secs(30))
+                    .connect_timeout(std::time::Duration::from_secs(5))
+                    .pool_max_idle_per_host(20)
+                    .pool_idle_timeout(std::time::Duration::from_secs(90))
+                    .resolve_to_addrs(host, &safe_addresses)
+                    .build()?;
+                PINNED_HTTP_CLIENTS.insert(cache_key, client.clone());
+                client
+            }
         }
     };
 
@@ -235,12 +267,30 @@ pub async fn forward_request(
         })
         .collect();
 
-    let content = resp.bytes().await?.to_vec();
+    let content_type = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let content_length = resp
+        .headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok());
+
+    let body = if content_type.contains("text/html")
+        && content_length.map(|l| l <= INJECT_BUFFER_LIMIT).unwrap_or(true)
+    {
+        ForwardBody::Buffered(resp.bytes().await?.to_vec())
+    } else {
+        ForwardBody::Streaming(resp)
+    };
 
     Ok(ForwardResult {
-        content,
         status,
         headers: resp_headers,
+        body,
     })
 }
 

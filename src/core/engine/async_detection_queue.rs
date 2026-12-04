@@ -1,3 +1,4 @@
+#[cfg(test)]
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -6,7 +7,9 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 
 use crate::config::settings::SharedSettings;
-use crate::core::engine::waf_engine::{detect_request, DetectionResult};
+#[cfg(test)]
+use crate::core::engine::waf_engine::DetectionResult;
+use crate::core::engine::waf_engine::detect_request;
 
 #[derive(Debug, Clone)]
 pub struct DetectionTask {
@@ -20,6 +23,9 @@ pub struct DetectionTask {
     pub args: Arc<HashMap<String, String>>,
 }
 
+/// Test-only result sink entry. Production detection results are consumed by
+/// the logging/session pipeline instead of being retained in memory.
+#[cfg(test)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AsyncDetectionResult {
     pub request_id: String,
@@ -52,6 +58,8 @@ pub struct AsyncDetectionQueue {
     senders: Vec<mpsc::Sender<DetectionTask>>,
     next_worker: AtomicUsize,
     stats: Arc<DetectionQueueStats>,
+    /// Result sink for tests only. Production results are consumed by the
+    /// logging/session pipeline; retaining them here would grow unbounded.
     #[cfg(test)]
     pub results: Arc<DashMap<String, AsyncDetectionResult>>,
 }
@@ -190,6 +198,7 @@ pub fn start_async_detection_workers(
     let worker_count = worker_count.max(1);
     let per_worker_capacity = std::cmp::max(1, queue_size / worker_count);
     let mut senders = Vec::with_capacity(worker_count);
+    #[cfg(test)]
     let results = Arc::new(DashMap::new());
     let stats = Arc::new(DetectionQueueStats::default());
 
@@ -198,6 +207,7 @@ pub fn start_async_detection_workers(
         senders.push(sender);
 
         let settings_clone = settings.clone();
+        #[cfg(test)]
         let results_clone = results.clone();
         let stats_clone = stats.clone();
 
@@ -224,15 +234,22 @@ pub fn start_async_detection_workers(
                         )
                         .await;
 
-                        let result = AsyncDetectionResult {
-                            request_id: request_id.clone(),
-                            detection,
-                            timestamp: chrono::Utc::now(),
-                        };
+                        // Retain results in tests only; production keeps no
+                        // per-request state (bounded memory).
+                        #[cfg(test)]
+                        {
+                            let result = AsyncDetectionResult {
+                                request_id: request_id.clone(),
+                                detection,
+                                timestamp: chrono::Utc::now(),
+                            };
+                            results_clone.insert(result.request_id.clone(), result);
+                        }
+                        #[cfg(not(test))]
+                        drop(detection);
 
                         tracing::debug!("Async detection completed for request: {}", request_id);
 
-                        results_clone.insert(result.request_id.clone(), result);
                         stats_clone.in_flight.fetch_sub(1, Ordering::Relaxed);
                         stats_clone.completed.fetch_add(1, Ordering::Relaxed);
                     }

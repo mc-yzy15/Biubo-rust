@@ -85,7 +85,10 @@ jobs:
         run: |
           ARTIFACT_NAME="${{ env.PROJECT_NAME }}-${{ inputs.version }}-${{ matrix.target }}"
           mkdir -p dist
-          7z a "dist/${ARTIFACT_NAME}.zip" "target/${{ matrix.target }}/release/${{ env.PROJECT_NAME }}.exe"
+          # Bundle runtime resources so the archive runs without a repo checkout.
+          7z a "dist/${ARTIFACT_NAME}.zip" \
+            "target/${{ matrix.target }}/release/${{ env.PROJECT_NAME }}.exe" \
+            page templates config.example.json
 
       - name: Create MSI installer (WiX)
         continue-on-error: true
@@ -113,6 +116,9 @@ jobs:
     name: Build Windows ARM64
     runs-on: windows-latest
     timeout-minutes: 60
+    # Best-effort: the runner may lack the VS ARM64 component set; a failure
+    # here must not block the whole release.
+    continue-on-error: true
     strategy:
       fail-fast: false
       matrix:
@@ -169,7 +175,10 @@ jobs:
         run: |
           ARTIFACT_NAME="${{ env.PROJECT_NAME }}-${{ inputs.version }}-${{ matrix.target }}"
           mkdir -p dist
-          7z a "dist/${ARTIFACT_NAME}.zip" "target/${{ matrix.target }}/release/${{ env.PROJECT_NAME }}.exe"
+          # Bundle runtime resources so the archive runs without a repo checkout.
+          7z a "dist/${ARTIFACT_NAME}.zip" \
+            "target/${{ matrix.target }}/release/${{ env.PROJECT_NAME }}.exe" \
+            page templates config.example.json
 
       - name: Upload Windows ARM64 artifacts
         uses: actions/upload-artifact@v4
@@ -238,7 +247,10 @@ jobs:
         run: |
           ARTIFACT_NAME="${{ env.PROJECT_NAME }}-${{ inputs.version }}-${{ matrix.target }}"
           mkdir -p dist
-          tar czf "dist/${ARTIFACT_NAME}.tar.gz" -C "target/${{ matrix.target }}/release" "${{ env.PROJECT_NAME }}"
+          # Bundle runtime resources so the archive runs without a repo checkout.
+          tar czf "dist/${ARTIFACT_NAME}.tar.gz" \
+            -C "target/${{ matrix.target }}/release" "${{ env.PROJECT_NAME }}" \
+            -C "${{ github.workspace }}" page templates config.example.json
 
       - name: Build DEB package
         continue-on-error: true
@@ -338,7 +350,10 @@ jobs:
         run: |
           ARTIFACT_NAME="${{ env.PROJECT_NAME }}-${{ inputs.version }}-${{ matrix.target }}"
           mkdir -p dist
-          tar czf "dist/${ARTIFACT_NAME}.tar.gz" -C "target/${{ matrix.target }}/release" "${{ env.PROJECT_NAME }}"
+          # Bundle runtime resources so the archive runs without a repo checkout.
+          tar czf "dist/${ARTIFACT_NAME}.tar.gz" \
+            -C "target/${{ matrix.target }}/release" "${{ env.PROJECT_NAME }}" \
+            -C "${{ github.workspace }}" page templates config.example.json
 
       - name: Build DEB package
         continue-on-error: true
@@ -524,7 +539,10 @@ jobs:
         run: |
           ARTIFACT_NAME="${{ env.PROJECT_NAME }}-${{ inputs.version }}-${{ matrix.target }}"
           mkdir -p dist
-          tar czf "dist/${ARTIFACT_NAME}.tar.gz" -C "target/${{ matrix.target }}/release" "${{ env.PROJECT_NAME }}"
+          # Bundle runtime resources so the archive runs without a repo checkout.
+          tar czf "dist/${ARTIFACT_NAME}.tar.gz" \
+            -C "target/${{ matrix.target }}/release" "${{ env.PROJECT_NAME }}" \
+            -C "${{ github.workspace }}" page templates config.example.json
 
       - name: Build DEB package (LoongArch64)
         continue-on-error: true
@@ -549,6 +567,141 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: ${{ env.PROJECT_NAME }}-${{ inputs.version }}-${{ matrix.target }}-linux-loongarch64
+          path: dist/*
+          retention-days: ${{ inputs.retention_days }}
+          if-no-files-found: error
+
+  build-linux-x86_64-musl:
+    name: Build Linux x86_64 (musl static)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install cross
+        run: cargo install cross --locked
+
+      - name: Cache Cargo registry
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/registry
+          key: ${{ runner.os }}-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-registry-
+
+      - name: Cache Cargo index
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/index
+          key: ${{ runner.os }}-cargo-index-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-index-
+
+      - name: Cache Cargo build
+        uses: actions/cache@v4
+        with:
+          path: target/${{ matrix.target }}/release
+          key: ${{ runner.os }}-cargo-build-${{ matrix.target }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-build-${{ matrix.target }}-
+
+      - name: Build release binary (static musl)
+        # mimalloc is excluded on musl targets, so no C toolchain is needed.
+        run: cross build --release --target ${{ matrix.target }} --verbose
+
+      - name: Create TAR.GZ archive
+        shell: bash
+        run: |
+          ARTIFACT_NAME="${{ env.PROJECT_NAME }}-${{ inputs.version }}-${{ matrix.target }}"
+          mkdir -p dist
+          tar czf "dist/${ARTIFACT_NAME}.tar.gz" \
+            -C "target/${{ matrix.target }}/release" "${{ env.PROJECT_NAME }}" \
+            -C "${{ github.workspace }}" page templates config.example.json
+
+      - name: Upload Linux x86_64 musl artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.PROJECT_NAME }}-${{ inputs.version }}-${{ matrix.target }}-linux-musl
+          path: dist/*
+          retention-days: ${{ inputs.retention_days }}
+          if-no-files-found: error
+
+  build-linux-aarch64-musl:
+    name: Build Linux ARM64 (musl static)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-unknown-linux-musl
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install cross
+        run: cargo install cross --locked
+
+      - name: Cache Cargo registry
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/registry
+          key: ${{ runner.os }}-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-registry-
+
+      - name: Cache Cargo index
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/index
+          key: ${{ runner.os }}-cargo-index-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-index-
+
+      - name: Cache Cargo build
+        uses: actions/cache@v4
+        with:
+          path: target/${{ matrix.target }}/release
+          key: ${{ runner.os }}-cargo-build-${{ matrix.target }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-build-${{ matrix.target }}-
+
+      - name: Build release binary (static musl)
+        run: cross build --release --target ${{ matrix.target }} --verbose
+
+      - name: Create TAR.GZ archive
+        shell: bash
+        run: |
+          ARTIFACT_NAME="${{ env.PROJECT_NAME }}-${{ inputs.version }}-${{ matrix.target }}"
+          mkdir -p dist
+          tar czf "dist/${ARTIFACT_NAME}.tar.gz" \
+            -C "target/${{ matrix.target }}/release" "${{ env.PROJECT_NAME }}" \
+            -C "${{ github.workspace }}" page templates config.example.json
+
+      - name: Upload Linux ARM64 musl artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.PROJECT_NAME }}-${{ inputs.version }}-${{ matrix.target }}-linux-musl
           path: dist/*
           retention-days: ${{ inputs.retention_days }}
           if-no-files-found: error
@@ -605,13 +758,16 @@ jobs:
         run: |
           ARTIFACT_NAME="${{ env.PROJECT_NAME }}-${{ inputs.version }}-${{ matrix.target }}"
           mkdir -p dist
-          tar czf "dist/${ARTIFACT_NAME}.tar.gz" -C "target/${{ matrix.target }}/release" "${{ env.PROJECT_NAME }}"
+          # Bundle runtime resources so the archive runs without a repo checkout.
+          tar czf "dist/${ARTIFACT_NAME}.tar.gz" \
+            -C "target/${{ matrix.target }}/release" "${{ env.PROJECT_NAME }}" \
+            -C "${{ github.workspace }}" page templates config.example.json
 
       - name: Create DMG package
         shell: bash
         run: |
           chmod +x scripts/create-dmg.sh
-          ./scripts/create-dmg.sh "${{ inputs.version }}" "target/${{ matrix.target }}/release/${{ env.PROJECT_NAME }}" "dist"
+          ./scripts/create-dmg.sh "${{ inputs.version }}" "target/${{ matrix.target }}/release/${{ env.PROJECT_NAME }}" "dist" "${{ matrix.target }}"
 
       - name: Upload macOS x64 artifacts
         uses: actions/upload-artifact@v4
@@ -673,13 +829,16 @@ jobs:
         run: |
           ARTIFACT_NAME="${{ env.PROJECT_NAME }}-${{ inputs.version }}-${{ matrix.target }}"
           mkdir -p dist
-          tar czf "dist/${ARTIFACT_NAME}.tar.gz" -C "target/${{ matrix.target }}/release" "${{ env.PROJECT_NAME }}"
+          # Bundle runtime resources so the archive runs without a repo checkout.
+          tar czf "dist/${ARTIFACT_NAME}.tar.gz" \
+            -C "target/${{ matrix.target }}/release" "${{ env.PROJECT_NAME }}" \
+            -C "${{ github.workspace }}" page templates config.example.json
 
       - name: Create DMG package
         shell: bash
         run: |
           chmod +x scripts/create-dmg.sh
-          ./scripts/create-dmg.sh "${{ inputs.version }}" "target/${{ matrix.target }}/release/${{ env.PROJECT_NAME }}" "dist"
+          ./scripts/create-dmg.sh "${{ inputs.version }}" "target/${{ matrix.target }}/release/${{ env.PROJECT_NAME }}" "dist" "${{ matrix.target }}"
 
       - name: Upload macOS ARM64 artifacts
         uses: actions/upload-artifact@v4
@@ -697,6 +856,8 @@ jobs:
         build-windows-arm64,
         build-linux-x86_64,
         build-linux-arm64,
+        build-linux-x86_64-musl,
+        build-linux-aarch64-musl,
         build-linux-loongarch64,
         build-macos-x64,
         build-macos-arm64,
@@ -752,6 +913,8 @@ jobs:
           echo "| Ubuntu/Debian | ARM64 | TAR.GZ, DEB |" >> release_notes.md
           echo "| CentOS/RHEL/Fedora (YUM/DNF) | x86_64 | TAR.GZ, RPM |" >> release_notes.md
           echo "| CentOS/RHEL/Fedora (YUM/DNF) | ARM64 | TAR.GZ, RPM |" >> release_notes.md
+          echo "| Alpine/static Linux | x86_64 (musl) | TAR.GZ |" >> release_notes.md
+          echo "| Alpine/static Linux | ARM64 (musl) | TAR.GZ |" >> release_notes.md
           echo "| Loongnix/UOS (龙芯) | LoongArch64 | TAR.GZ, DEB, RPM |" >> release_notes.md
           echo "| macOS | x86_64 (Intel) | TAR.GZ, DMG |" >> release_notes.md
           echo "| macOS | ARM64 (Apple Silicon) | TAR.GZ, DMG |" >> release_notes.md
@@ -818,6 +981,13 @@ jobs:
           mkdir -p release-assets
           find release-artifacts -type f -exec cp {} release-assets/ \;
           ls -la release-assets/
+
+      - name: Generate SHA256 checksums
+        shell: bash
+        run: |
+          cd release-assets
+          find . -maxdepth 1 -type f -print0 | xargs -0 sha256sum > SHA256SUMS
+          cat SHA256SUMS
 
       - name: Create release
         uses: softprops/action-gh-release@v2
